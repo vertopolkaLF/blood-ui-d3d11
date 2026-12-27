@@ -1,0 +1,12 @@
+.blood/
+dist/
+__pycache__/
+*.exe
+*.lib
+*.obj
+*.pdb
+*.pyc
+*.o
+*.dxbc
+*.png
+!docs/scene.png

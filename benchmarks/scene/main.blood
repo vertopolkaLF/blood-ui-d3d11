@@ -1,0 +1,818 @@
+namespace scene
+
+// Headless Blood UI renderer benchmark scene.
+// Exercises text across system faces, translucent surfaces, rounded shapes,
+// linear gradients, shadows, vector strokes/arcs/Beziers, Gouraud triangles,
+// a procedurally generated RGBA image, and an overlay pass without icon symbols
+// or external assets.
+
+const WINDOW_W: f32 = 800.0
+const WINDOW_H: f32 = 500.0
+const TEX_W: u64 = 160u64
+const TEX_H: u64 = 160u64
+
+const DEFAULT_WARMUP: u64 = 30u64
+const DEFAULT_REPAINT: u64 = 240u64
+const DEFAULT_REBUILD: u64 = 300u64
+const DEFAULT_SETTLE_MS: u64 = 80u64
+
+const TWO_PI: f32 = 6.2831853
+const HALF_PI: f32 = 1.5707963
+
+@derive(Copy, Eq)
+enum Msg {
+    Noop
+}
+
+struct Config {
+    warmup: u64 = DEFAULT_WARMUP
+    repaint: u64 = DEFAULT_REPAINT
+    rebuild: u64 = DEFAULT_REBUILD
+    settle_ms: u64 = DEFAULT_SETTLE_MS
+    frame_path: str = "frame.raw"
+    png_path: str = ""
+}
+
+@derive(Copy)
+struct BenchState {
+    tick: u64 = 0u64
+    phase: f32 = 0.0
+    texture: ui.ImageId = ui.ImageId.none()
+}
+
+priv fn make_state(tick: u64, texture: ui.ImageId) -> BenchState {
+    let phase = ((tick % 120u64).to_f32() / 120.0) * TWO_PI
+    BenchState { tick, phase, texture }
+}
+
+priv fn parse_config(args: Vec<str>) -> Result<Config, str> {
+    let cfg = Config {}
+    let n = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        let arg = args[i]
+        if arg == "--warmup" || arg == "--repaint" || arg == "--rebuild" || arg == "--settle-ms" {
+            if i + 1u64 >= n { return .Err("missing value for $arg") }
+            let raw = args[i + 1u64]
+            let val = try { std.num.parse_u64(raw)? } catch { _ => return .Err("invalid integer for $arg: $raw") }
+            if arg == "--warmup" {
+                cfg.warmup = val
+            } else if arg == "--repaint" {
+                cfg.repaint = val
+            } else if arg == "--rebuild" {
+                cfg.rebuild = val
+            } else {
+                cfg.settle_ms = val
+            }
+            i += 2u64
+        } else if arg == "--frame" {
+            if i + 1u64 >= n { return .Err("missing value for --frame") }
+            cfg.frame_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--png" {
+            if i + 1u64 >= n { return .Err("missing value for --png") }
+            cfg.png_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unknown argument: $arg")
+        }
+    }
+    .Ok(cfg)
+}
+
+priv fn build_procedural_texture() -> Vec<u8> {
+    let total = TEX_W * TEX_H * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    let cx = TEX_W.to_f32() * 0.5
+    let cy = TEX_H.to_f32() * 0.5
+    let max_r = TEX_W.to_f32() * 0.48
+    for y in 0u64..TEX_H {
+        let fy = y.to_f32()
+        let dy = fy - cy
+        let v = fy / TEX_H.to_f32()
+        for x in 0u64..TEX_W {
+            let fx = x.to_f32()
+            let dx = fx - cx
+            let u = fx / TEX_W.to_f32()
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let ring = 0.5 + 0.5 * std.f32.sin(dist * 0.28)
+            let wave = 0.5 + 0.5 * std.f32.cos((u * 4.0 - v * 3.0) * 3.1415926)
+            let checker = (((x / 16u64) + (y / 16u64)) % 2u64) == 0u64
+
+            let r_f = 34.0 + u * 128.0 + ring * 58.0
+            let g_f = 56.0 + v * 116.0 + wave * 48.0
+            let b_f = 112.0 + (1.0 - u) * 96.0 + ring * 36.0
+            let a_base: f32 = if dist < max_r {
+                if checker { 236.0 } else { 196.0 }
+            } else {
+                let fade = ui.clamp01(1.0 - (dist - max_r) / 14.0)
+                fade * 170.0
+            }
+
+            pixels.push(to_u8_byte(r_f))
+            pixels.push(to_u8_byte(g_f))
+            pixels.push(to_u8_byte(b_f))
+            pixels.push(to_u8_byte(a_base))
+        }
+    }
+    pixels
+}
+
+priv fn to_u8_byte(v: f32) -> u8 {
+    let scaled = ui.clamp01(v / 255.0).to_f64() * 255.0 + 0.5
+    if scaled <= 0.0 { 0u8 } else if scaled >= 255.0 { 255u8 } else { scaled.to_u64().to_u8() }
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.resize_u8(n, 0u8)
+    out
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift_i in 0u64..16u64 {
+        let shift = (15u64 - shift_i) * 4u64
+        let nib = (v >> shift) & 15u64
+        let ch = digits[nib..nib + 1u64]
+        out.push(ch)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash_pixels_fnv1a(bytes: [u8]) -> (u64, u64, u64) {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let non_zero_pixels: u64 = 0u64
+    let n = bytes.len
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let b = bytes[i]
+        let g = bytes[i + 1u64]
+        let r = bytes[i + 2u64]
+        let a = bytes[i + 3u64]
+        if b != 0u8 || g != 0u8 || r != 0u8 {
+            non_zero_pixels += 1u64
+        }
+        h = (h ^ b.to_u64()) * prime
+        h = (h ^ g.to_u64()) * prime
+        h = (h ^ r.to_u64()) * prime
+        h = (h ^ a.to_u64()) * prime
+        i += 4u64
+    }
+    // Count distinct RGB buckets across a strided sample to detect flat frames.
+    let buckets = Set.new<u32>()
+    let stride = 97u64 * 4u64
+    let j: u64 = 0u64
+    let checks: u64 = 0u64
+    while j + 3u64 < n && checks < 4096u64 {
+        let packed = (bytes[j].to_u32() << 16u32) | (bytes[j + 1u64].to_u32() << 8u32) | bytes[j + 2u64].to_u32()
+        let _ = buckets.insert(packed)
+        j += stride
+        checks += 1u64
+    }
+    (h, non_zero_pixels, buckets.len())
+}
+
+priv fn print_samples(phase: str, metric: str, values: view Vec<u64>) needs { std.sys.Stdio } {
+    let n = values.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end = if i + 20u64 < n { i + 20u64 } else { n }
+        let line = "samples $phase $metric"
+        let j = i
+        while j < end {
+            let v = values[j]
+            line = "$line $v"
+            j += 1u64
+        }
+        std.sys.Stdio.eprintln(line)
+        i = end
+    }
+}
+
+priv fn paint_vector_panel(st: BenchState, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let pad_x: f32 = 14.0
+    let pad_y: f32 = 12.0
+    let chart_w = w - 134.0
+    let chart_h = h - pad_y * 2.0
+
+    // Background grid lines.
+    let grid_st = ui.canvas.StrokeStyle {
+        width: 1.0
+        ink: ui.Color.srgb(160u8, 184u8, 224u8, 0.14)
+    }
+    for row in 0u64..5u64 {
+        let gy = pad_y + chart_h * (row.to_f32() / 4.0)
+        c.line(ui.canvas.Pt.new(pad_x, gy), ui.canvas.Pt.new(pad_x + chart_w, gy), grid_st)
+    }
+    for col in 0u64..7u64 {
+        let gx = pad_x + chart_w * (col.to_f32() / 6.0)
+        c.line(ui.canvas.Pt.new(gx, pad_y), ui.canvas.Pt.new(gx, pad_y + chart_h), grid_st)
+    }
+
+    // Clipped translucent Gouraud-shaded area mesh under a dynamic wave.
+    c.set_clip(ui.Rect.new(pad_x, pad_y, chart_w, chart_h))
+    let segs: u64 = 18u64
+    let base_y = pad_y + chart_h
+    let top_ink = ui.Color.srgb(76u8, 198u8, 255u8, 0.50)
+    let bot_ink = ui.Color.srgb(42u8, 92u8, 210u8, 0.06)
+    let wave_st = ui.canvas.StrokeStyle {
+        width: 2.4
+        ink: ui.Color.srgb(122u8, 226u8, 255u8, 0.94)
+        caps: ui.CAP_ROUND
+    }
+    let prev_x = pad_x
+    let prev_y = pad_y + chart_h * (0.48 + 0.24 * std.f32.sin(st.phase) + 0.10 * std.f32.cos(st.phase * 1.7))
+    for s in 1u64..=segs {
+        let t = s.to_f32() / segs.to_f32()
+        let x = pad_x + chart_w * t
+        let y = pad_y + chart_h * (
+            0.48
+            + 0.24 * std.f32.sin(st.phase + t * 5.2)
+            + 0.10 * std.f32.cos(st.phase * 1.7 - t * 8.4)
+        )
+        let p0 = ui.canvas.Pt.new(prev_x, prev_y)
+        let p1 = ui.canvas.Pt.new(x, y)
+        let b0 = ui.canvas.Pt.new(prev_x, base_y)
+        let b1 = ui.canvas.Pt.new(x, base_y)
+        c.tri(p0, p1, b0, top_ink, top_ink, bot_ink, 0u32)
+        c.tri(p1, b1, b0, top_ink, bot_ink, bot_ink, 0u32)
+        let mid_x = (prev_x + x) * 0.5
+        let ctrl_y = (prev_y + y) * 0.5 - 4.0 * std.f32.sin(st.phase + t * 6.0)
+        c.quad_bezier(p0, ui.canvas.Pt.new(mid_x, ctrl_y), p1, wave_st)
+        prev_x = x
+        prev_y = y
+    }
+
+    // Secondary cubic Bezier signal + dashed reference threshold.
+    let cubic_st = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: ui.Color.srgb(245u8, 152u8, 92u8, 0.86)
+        caps: ui.CAP_ROUND
+    }
+    let shift = 14.0 * std.f32.sin(st.phase * 2.0)
+    c.cubic_bezier(
+        ui.canvas.Pt.new(pad_x + 6.0, pad_y + chart_h * 0.72),
+        ui.canvas.Pt.new(pad_x + chart_w * 0.32, pad_y + chart_h * 0.18 + shift),
+        ui.canvas.Pt.new(pad_x + chart_w * 0.68, pad_y + chart_h * 0.82 - shift),
+        ui.canvas.Pt.new(pad_x + chart_w - 6.0, pad_y + chart_h * 0.34),
+        cubic_st,
+    )
+
+    let dash_y = pad_y + chart_h * 0.36
+    let dash_st = ui.canvas.StrokeStyle {
+        width: 1.5
+        ink: ui.Color.srgb(220u8, 232u8, 255u8, 0.42)
+        dash_period: 10.0
+        dash_duty: 0.55
+        caps: ui.CAP_ROUND | ui.CAP_DASH
+    }
+    c.line(ui.canvas.Pt.new(pad_x, dash_y), ui.canvas.Pt.new(pad_x + chart_w, dash_y), dash_st)
+    c.clear_clip()
+
+    // Right side of canvas: layered translucent polygon + concentric progress rings.
+    let cx = w - 62.0
+    let cy = h * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+
+    let tri_r: f32 = 24.0
+    let a0 = st.phase
+    let a1 = st.phase + TWO_PI / 3.0
+    let a2 = st.phase + (TWO_PI * 2.0) / 3.0
+    let v0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * tri_r, cy + std.f32.sin(a0) * tri_r)
+    let v1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * tri_r, cy + std.f32.sin(a1) * tri_r)
+    let v2 = ui.canvas.Pt.new(cx + std.f32.cos(a2) * tri_r, cy + std.f32.sin(a2) * tri_r)
+    c.set_alpha(0.68)
+    c.tri(
+        v0, v1, v2,
+        ui.Color.srgb(96u8, 212u8, 255u8, 0.90),
+        ui.Color.srgb(168u8, 118u8, 255u8, 0.85),
+        ui.Color.srgb(255u8, 138u8, 112u8, 0.85),
+        0u32,
+    )
+    let inner_r: f32 = 15.0
+    let b0 = ui.canvas.Pt.new(cx + std.f32.cos(-a0) * inner_r, cy + std.f32.sin(-a0) * inner_r)
+    let b1 = ui.canvas.Pt.new(cx + std.f32.cos(-a1) * inner_r, cy + std.f32.sin(-a1) * inner_r)
+    let b2 = ui.canvas.Pt.new(cx + std.f32.cos(-a2) * inner_r, cy + std.f32.sin(-a2) * inner_r)
+    c.tri_solid(b0, b1, b2, ui.Color.srgb(245u8, 249u8, 255u8, 0.45), 0u32)
+    c.set_alpha(1.0)
+
+    let track_st = ui.canvas.StrokeStyle {
+        width: 5.5
+        ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.12)
+        caps: ui.CAP_ROUND
+    }
+    let outer_st = ui.canvas.StrokeStyle {
+        width: 5.5
+        ink: ui.Color.srgb(84u8, 214u8, 178u8, 0.90)
+        caps: ui.CAP_ROUND
+    }
+    let inner_st = ui.canvas.StrokeStyle {
+        width: 4.0
+        ink: ui.Color.srgb(122u8, 168u8, 255u8, 0.86)
+        caps: ui.CAP_ROUND
+    }
+    let outer_level = 0.25 + 0.65 * (0.5 + 0.5 * std.f32.sin(st.phase))
+    let inner_level = 0.20 + 0.70 * (0.5 + 0.5 * std.f32.cos(st.phase * 1.5))
+    c.arc(center, 44.0, -HALF_PI, TWO_PI - HALF_PI, track_st)
+    c.ring(center, 44.0, -HALF_PI, TWO_PI - HALF_PI, outer_level, outer_st)
+    c.arc(center, 33.0, -HALF_PI, TWO_PI - HALF_PI, track_st)
+    c.ring(center, 33.0, -HALF_PI, TWO_PI - HALF_PI, inner_level, inner_st)
+}
+
+priv fn draw_scene(st: BenchState, mut v: ui.View<Msg>) {
+    let pct_a = 20u64 + ((st.tick * 7u64) % 75u64)
+    let pct_b = 15u64 + ((st.tick * 11u64 + 29u64) % 80u64)
+    let pct_c = 25u64 + ((st.tick * 5u64 + 41u64) % 70u64)
+    let phase_deg = ((st.tick % 120u64) * 3u64)
+
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets.all(18.0)
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(14u8, 20u8, 32u8, 1.0)
+            to: ui.Color.srgb(24u8, 35u8, 54u8, 1.0)
+            vertical: true
+        })
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(238u8, 243u8, 252u8, 1.0))
+        font: ui.Font.sized(19.0, ui.FACE_BOLD)
+    })
+    let subtitle_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(156u8, 174u8, 204u8, 0.88))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let pill_box_st = v.style(ui.Style {
+        pad: ui.Insets.xy(11.0, 5.0)
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(42u8, 62u8, 96u8, 0.62))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(138u8, 180u8, 248u8, 0.35))
+    })
+    let pill_txt_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(218u8, 232u8, 255u8, 0.96))
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+    })
+    let card_st = v.style(ui.Style {
+        pad: ui.Insets.all(12.0)
+        radius: 13.0
+        corners: .Squircle
+        bg: .Some(ui.Color.srgb(25u8, 36u8, 56u8, 0.76))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(144u8, 176u8, 224u8, 0.22))
+        shadow_blur: 14.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.34
+    })
+    let card_title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(172u8, 192u8, 222u8, 0.92))
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+    })
+    let metric_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 247u8, 255u8, 1.0))
+        font: ui.Font.sized(20.0, ui.FACE_TABULAR_MONO)
+    })
+    let bar_track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        clip_children: true
+    })
+    let bar_a_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(80u8, 204u8, 255u8, 0.90))
+    })
+    let bar_b_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(94u8, 218u8, 166u8, 0.90))
+    })
+    let bar_c_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(244u8, 166u8, 92u8, 0.90))
+    })
+    let dot_a_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(ui.Color.srgb(80u8, 204u8, 255u8, 0.92))
+    })
+    let dot_b_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(ui.Color.srgb(94u8, 218u8, 166u8, 0.92))
+    })
+    let dot_c_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(ui.Color.srgb(244u8, 166u8, 92u8, 0.92))
+    })
+    let canvas_card_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 14.0
+        corners: .Rounded
+        bg: .Some(ui.Color.srgb(18u8, 27u8, 44u8, 0.72))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(122u8, 166u8, 232u8, 0.24))
+        clip_children: true
+    })
+    let clip_strip_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 9.0)
+        radius: 11.0
+        bg: .Some(ui.Color.srgb(30u8, 44u8, 68u8, 0.64))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(164u8, 192u8, 234u8, 0.20))
+        opacity: 0.92
+        clip_children: true
+    })
+    let face_reg_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(220u8, 230u8, 246u8, 0.94))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let face_med_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(168u8, 214u8, 255u8, 0.94))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let face_mono_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(164u8, 234u8, 198u8, 0.94))
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+    })
+    let img_frame_st = v.style(ui.Style {
+        radius: 12.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(180u8, 206u8, 248u8, 0.30))
+        clip_children: true
+    })
+    let alpha_layer_1 = v.style(ui.Style {
+        radius: 12.0
+        bg: .Some(ui.Color.srgb(58u8, 134u8, 255u8, 0.44))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(184u8, 222u8, 255u8, 0.48))
+    })
+    let alpha_layer_2 = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(246u8, 126u8, 152u8, 0.38))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 196u8, 212u8, 0.45))
+        opacity: 0.88
+    })
+    let alpha_layer_3 = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(ui.Color.srgb(104u8, 232u8, 186u8, 0.34))
+        border_w: 1.5
+        border: .Some(ui.Color.srgb(220u8, 255u8, 240u8, 0.56))
+    })
+    let row_even_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.5)
+        radius: 7.0
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
+    })
+    let row_odd_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.5)
+        radius: 7.0
+        bg: .Some(ui.Color.srgb(112u8, 162u8, 242u8, 0.13))
+    })
+    let row_label_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(198u8, 212u8, 234u8, 0.92))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let row_val_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(236u8, 244u8, 255u8, 0.96))
+        font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Right)
+    })
+    let hud_wrap_st = v.style(ui.Style {
+        pad: ui.Insets.all(9.0)
+        overlay: true
+        blocks_input: false
+    })
+    let hud_chip_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 7.0)
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(16u8, 26u8, 44u8, 0.84))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(116u8, 206u8, 255u8, 0.45))
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.44
+        overlay: true
+        blocks_input: false
+    })
+    let hud_text_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(212u8, 236u8, 255u8, 0.96))
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+    })
+
+    v.stack("viewport", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+            // Header row
+            v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("titles", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("title", "Blood UI Renderer Benchmark", title_st)
+                    v.text("subtitle", "2x resolution   /   DirectWrite text, layered shapes, curves and textures", subtitle_st)
+                }
+                v.row("pills", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.row("pill_tick_box", ui.Box { w: .Hug, h: .Hug, style: pill_box_st }) { mut v =>
+                        v.text("pill_tick", "TICK ${st.tick}", pill_txt_st)
+                    }
+                    v.row("pill_phase_box", ui.Box { w: .Hug, h: .Hug, style: pill_box_st }) { mut v =>
+                        v.text("pill_phase", "PHASE ${phase_deg} deg", pill_txt_st)
+                    }
+                }
+            }
+
+            // Main body: left visual/metrics column + right layered alpha & table column
+            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                v.col("left", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                    // Three translucent metric cards
+                    v.row("cards", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        v.col("card_a", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                            v.row("hdr_a", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.rect("dot_a", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_a_st })
+                                v.text("lbl_a", "Quad Pipeline", card_title_st)
+                            }
+                            v.text("val_a", "${pct_a}%", metric_st)
+                            v.row("trk_a", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: bar_track_st }) { mut v =>
+                                v.rect("fill_a", ui.Box { w: .Fixed { pt: pct_a.to_f32() * 1.25 }, h: .Fill, style: bar_a_st })
+                            }
+                        }
+                        v.col("card_b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                            v.row("hdr_b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.rect("dot_b", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_b_st })
+                                v.text("lbl_b", "Alpha Layers", card_title_st)
+                            }
+                            v.text("val_b", "${pct_b}%", metric_st)
+                            v.row("trk_b", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: bar_track_st }) { mut v =>
+                                v.rect("fill_b", ui.Box { w: .Fixed { pt: pct_b.to_f32() * 1.25 }, h: .Fill, style: bar_b_st })
+                            }
+                        }
+                        v.col("card_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                            v.row("hdr_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.rect("dot_c", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_c_st })
+                                v.text("lbl_c", "Vector Strokes", card_title_st)
+                            }
+                            v.text("val_c", "${pct_c}%", metric_st)
+                            v.row("trk_c", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: bar_track_st }) { mut v =>
+                                v.rect("fill_c", ui.Box { w: .Fixed { pt: pct_c.to_f32() * 1.25 }, h: .Fill, style: bar_c_st })
+                            }
+                        }
+                    }
+
+                    // Vector & triangle canvas panel
+                    v.col("canvas_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: canvas_card_st }) { mut v =>
+                        v.row("canvas_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("canvas_title", "Canvas Geometry", card_title_st)
+                            v.text("canvas_info", "470x186 pt", face_mono_st)
+                        }
+                        v.canvas_static("vector_canvas", ui.Size { w: 470.0, h: 186.0 }) { mut c =>
+                            paint_vector_panel(st, mut c)
+                        }
+                    }
+
+                    // Clipped typography & mixed-face strip
+                    v.col("type_strip", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: clip_strip_st }) { mut v =>
+                        v.text("line_reg", "Regular    Subpixel positioning keeps text aligned across the scene.", face_reg_st)
+                        v.text("line_med", "Medium    Frame ${st.tick} uses the same geometry for both renderers.", face_med_st)
+                        v.text("line_mono", "MONO 0123456789  A=${pct_a}  B=${pct_b}  C=${pct_c}  DEG=${phase_deg}", face_mono_st)
+                    }
+                }
+
+                // Right column: procedural texture + stacked alpha shapes + tabular status rows
+                v.col("right", ui.Box { w: .Fixed { pt: 256.0 }, h: .Fill, gap: 12.0 }) { mut v =>
+                    v.col("alpha_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                        v.text("alpha_title", "Image & Transparency", card_title_st)
+                        v.stack("alpha_stack", ui.Box { w: .Fill, h: .Fixed { pt: 148.0 }, style: img_frame_st }) { mut v =>
+                            if !st.texture.is_none() {
+                                v.image("proc_tex", ui.Size { w: 232.0, h: 148.0 }, st.texture)
+                            }
+                            v.col("layer_pad_1", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 14.0) }) { mut v =>
+                                v.rect("sheet_1", ui.Box { w: .Fixed { pt: 132.0 }, h: .Fixed { pt: 76.0 }, style: alpha_layer_1 })
+                            }
+                            v.col("layer_pad_2", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(54.0, 44.0) }) { mut v =>
+                                v.rect("sheet_2", ui.Box { w: .Fixed { pt: 144.0 }, h: .Fixed { pt: 52.0 }, style: alpha_layer_2 })
+                            }
+                            v.col("layer_pad_3", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(112.0, 22.0) }) { mut v =>
+                                v.rect("sheet_3", ui.Box { w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 88.0 }, style: alpha_layer_3 })
+                            }
+                            // Draw the status over the translucent preview, clear of the counter labels.
+                            v.col("hud_anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: hud_wrap_st }) { mut v =>
+                                v.row("hud_chip", ui.Box { w: .Hug, h: .Hug, style: hud_chip_st }) { mut v =>
+                                    v.text("hud_lbl", "OVERLAY   ${pct_a} / ${pct_b} / ${pct_c}", hud_text_st)
+                                }
+                            }
+                        }
+                    }
+
+                    v.col("table_card", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                        v.text("table_title", "Simulated Counters", card_title_st)
+                        for idx in 0u64..6u64 {
+                            let row_st = if (idx % 2u64) == 0u64 { row_even_st } else { row_odd_st }
+                            let label = match idx {
+                                0u64 => "Surface Pass"
+                                1u64 => "Text Atlas"
+                                2u64 => "Alpha Stack"
+                                3u64 => "Stroke Batch"
+                                4u64 => "Triangle Mesh"
+                                _ => "Overlay Layer"
+                            }
+                            let val = (st.tick * (idx + 3u64) + idx * 17u64) % 997u64
+                            v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                                v.text("lbl", label, row_label_st)
+                                v.text_box("val", "${val}.0", .Fixed { pt: 72.0 }, .Hug, row_val_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+}
+
+priv fn settle(ms: u64) needs { std.sys.Clock } {
+    if ms > 0u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+    }
+}
+
+priv fn run_bench(cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let t_launch = std.sys.Clock.now()
+
+    let win = ui.Window.open(WINDOW_W, WINDOW_H, "Blood UI Renderer Benchmark", .Dark, .Headless { scale: .Retina2x })
+    if !win.is_open() {
+        std.sys.Stdio.eprintln("error failed to open headless window")
+        return 2u8
+    }
+    defer win.close()
+
+    let px = win.pixel_size()
+    if px.is_empty() {
+        std.sys.Stdio.eprintln("error headless target has empty pixel size")
+        return 3u8
+    }
+
+    let tex_bytes = build_procedural_texture()
+    let tex_id = win.upload_image(tex_bytes.view_of(), TEX_W, TEX_H)
+    if tex_id.is_none() {
+        std.sys.Stdio.eprintln("error failed to upload procedural image")
+        return 4u8
+    }
+
+    let scene = ui.Scene.open<Msg>(512u64, WINDOW_W, WINDOW_H)
+    scene.prefer(.Instant)
+
+    let scale_milli = (px.w.to_f64() * 1000.0 / WINDOW_W.to_f64() + 0.5).to_u64()
+    std.sys.Stdio.eprintln("meta size ${px.w} ${px.h} scale $scale_milli warmup ${cfg.warmup} repaint ${cfg.repaint} rebuild ${cfg.rebuild}")
+
+    // Cold first frame
+    let first_state = make_state(0u64, tex_id)
+    let t_step0 = std.sys.Clock.now()
+    let first_kind = scene.step_host_with(first_state, mut win) { s, mut v => draw_scene(s, mut v) }
+    let t_step1 = std.sys.Clock.now()
+    let first_submit_us = win.present_offscreen(mut scene, first_kind, false)
+    let t_pres1 = std.sys.Clock.now()
+    if first_submit_us == 0u64 {
+        scene.close()
+        std.sys.Stdio.eprintln("error cold first present_offscreen failed")
+        return 5u8
+    }
+    let first_step_us = (t_step1 - t_step0) / 1000u64
+    let first_complete_us = (t_pres1 - t_step1) / 1000u64
+    let first_total_us = (t_pres1 - t_launch) / 1000u64
+    std.sys.Stdio.eprintln("first submit_us $first_submit_us complete_us $first_complete_us step_us $first_step_us total_us $first_total_us")
+    settle(cfg.settle_ms)
+
+    // Phase 0: Warmup (full rebuilds, excluded from benchmark stats)
+    std.sys.Stdio.eprintln("phase start warmup frames ${cfg.warmup}")
+    let w_start = std.sys.Clock.now()
+    for i in 0u64..cfg.warmup {
+        let st = make_state(i + 1u64, tex_id)
+        scene.invalidate()
+        let kind = scene.step_host_with(st, mut win) { s, mut v => draw_scene(s, mut v) }
+        if win.present_offscreen(mut scene, kind, false) == 0u64 {
+            scene.close()
+            std.sys.Stdio.eprintln("error warmup present_offscreen failed at frame $i")
+            return 6u8
+        }
+    }
+    let w_elapsed_us = (std.sys.Clock.now() - w_start) / 1000u64
+    std.sys.Stdio.eprintln("phase done warmup elapsed_us $w_elapsed_us")
+    settle(cfg.settle_ms)
+
+    // Phase 1: Cached repaint (no layout rebuild; isolates GPU submit & completion)
+    let repaint_submit: Vec<u64> = Vec.with_capacity(cfg.repaint)
+    let repaint_complete: Vec<u64> = Vec.with_capacity(cfg.repaint)
+    std.sys.Stdio.eprintln("phase start repaint frames ${cfg.repaint}")
+    let rp_start = std.sys.Clock.now()
+    for i in 0u64..cfg.repaint {
+        let p0 = std.sys.Clock.now()
+        let sub_us = win.present_offscreen(mut scene, .Paint, false)
+        let p1 = std.sys.Clock.now()
+        if sub_us == 0u64 {
+            scene.close()
+            std.sys.Stdio.eprintln("error repaint present_offscreen failed at frame $i")
+            return 7u8
+        }
+        repaint_submit.push(sub_us)
+        repaint_complete.push((p1 - p0) / 1000u64)
+    }
+    let rp_elapsed_us = (std.sys.Clock.now() - rp_start) / 1000u64
+    std.sys.Stdio.eprintln("phase done repaint elapsed_us $rp_elapsed_us")
+    settle(cfg.settle_ms)
+    print_samples("repaint", "submit_us", repaint_submit)
+    print_samples("repaint", "complete_us", repaint_complete)
+
+    // Phase 2: Full dynamic rebuild (state change + build/layout/encode + submit + GPU completion)
+    let rebuild_step: Vec<u64> = Vec.with_capacity(cfg.rebuild)
+    let rebuild_submit: Vec<u64> = Vec.with_capacity(cfg.rebuild)
+    let rebuild_complete: Vec<u64> = Vec.with_capacity(cfg.rebuild)
+    let rebuild_frame: Vec<u64> = Vec.with_capacity(cfg.rebuild)
+    std.sys.Stdio.eprintln("phase start rebuild frames ${cfg.rebuild}")
+    let rb_start = std.sys.Clock.now()
+    for i in 0u64..cfg.rebuild {
+        let st = make_state(cfg.warmup + i + 1u64, tex_id)
+        let f0 = std.sys.Clock.now()
+        scene.invalidate()
+        let kind = scene.step_host_with(st, mut win) { s, mut v => draw_scene(s, mut v) }
+        let f1 = std.sys.Clock.now()
+        let sub_us = win.present_offscreen(mut scene, kind, false)
+        let f2 = std.sys.Clock.now()
+        if sub_us == 0u64 {
+            scene.close()
+            std.sys.Stdio.eprintln("error rebuild present_offscreen failed at frame $i")
+            return 8u8
+        }
+        rebuild_step.push((f1 - f0) / 1000u64)
+        rebuild_submit.push(sub_us)
+        rebuild_complete.push((f2 - f1) / 1000u64)
+        rebuild_frame.push((f2 - f0) / 1000u64)
+    }
+    let rb_elapsed_us = (std.sys.Clock.now() - rb_start) / 1000u64
+    std.sys.Stdio.eprintln("phase done rebuild elapsed_us $rb_elapsed_us")
+    settle(cfg.settle_ms)
+    print_samples("rebuild", "step_us", rebuild_step)
+    print_samples("rebuild", "submit_us", rebuild_submit)
+    print_samples("rebuild", "complete_us", rebuild_complete)
+    print_samples("rebuild", "frame_us", rebuild_frame)
+
+    // Render one canonical reference tick so pixel verification is independent of --warmup/--rebuild counts.
+    let ref_state = make_state(42u64, tex_id)
+    scene.invalidate()
+    let ref_kind = scene.step_host_with(ref_state, mut win) { s, mut v => draw_scene(s, mut v) }
+    if win.present_offscreen(mut scene, ref_kind, false) == 0u64 {
+        scene.close()
+        std.sys.Stdio.eprintln("error reference frame present_offscreen failed")
+        return 9u8
+    }
+
+    let n_bytes = px.byte_len()
+    let pixels = alloc_zero_bytes(n_bytes)
+    let r0 = std.sys.Clock.now()
+    let got = win.read_pixels(mut pixels.items.slice_mut(0u64, n_bytes))
+    let r1 = std.sys.Clock.now()
+    let readback_us = (r1 - r0) / 1000u64
+    if got != n_bytes {
+        scene.close()
+        std.sys.Stdio.eprintln("error read_pixels returned $got expected $n_bytes")
+        return 10u8
+    }
+
+    if !cfg.png_path.is_empty() {
+        if !win.screenshot(cfg.png_path) {
+            scene.close()
+            std.sys.Stdio.eprintln("error screenshot failed for ${cfg.png_path}")
+            return 11u8
+        }
+    }
+
+    scene.close()
+
+    let (fnv_hash, non_zero_px, distinct_sample) = hash_pixels_fnv1a(pixels.view_of())
+    let fnv_hex = hex_u64(fnv_hash)
+    std.sys.Stdio.eprintln("pixel readback_us $readback_us bytes $n_bytes non_zero $non_zero_px distinct_sample $distinct_sample fnv1a64 $fnv_hex")
+
+    if cfg.frame_path != "none" && !cfg.frame_path.is_empty() {
+        try {
+            std.sys.Fs.write(cfg.frame_path, pixels)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("error failed to write frame to ${cfg.frame_path}")
+                return 12u8
+            }
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        match parse_config(args) {
+            .Ok(cfg) => run_bench(cfg)
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error $msg")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+/// Headless offscreen snapshot example rendering `counter-0.png` and `counter-1.png` at 320x160.
+namespace offscreen
+
+priv const WIDTH: f32 = 320.0
+priv const HEIGHT: f32 = 160.0
+
+@derive(Copy, Eq)
+priv enum Msg {
+    Decrement
+    Increment
+    Reset
+}
+
+@derive(Copy)
+priv struct State {
+    count: i64 = 0
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root_st = v.style(ui.Style.plain().with_bg(theme.bg).with_pad_all(12.0))
+    let card_st = v.style(
+        ui.Style.plain()
+            .with_bg(theme.surface)
+            .with_border(1.0, theme.border)
+            .with_radius(10.0)
+            .with_corners(.Rounded)
+            .with_pad_xy(16.0, 14.0),
+    )
+    let label_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            .with_color(theme.muted),
+    )
+    let value_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(28.0, ui.FACE_SEMIBOLD))
+            .with_color(theme.text),
+    )
+
+    v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        v.col("card", ui.Box { max_w: 296.0, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.col("summary", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("label", "Counter", label_st)
+                v.text("value", "${s.count}", value_st)
+            }
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "decrement", "Decrease", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .Decrement)
+                ui.kit.button(mut v, "increment", "Increase", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .Increment)
+                ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: s.count == 0 }, .Dark, .Reset)
+            }
+        }
+    }
+}
+
+priv fn render() -> u8 needs { ui.WindowHost } {
+    let win = ui.Window.open(WIDTH, HEIGHT, "Counter", .Dark, .Headless { scale: .Scale1x })
+    if !win.is_open() { return 2u8 }
+    defer win.close()
+
+    let scene = ui.Scene.open<Msg>(64u64, WIDTH, HEIGHT)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    for i in 0u64..2u64 {
+        let state = State { count: i.to_i64() }
+        scene.invalidate()
+        let kind = scene.step_host_with(state, mut win) { st, mut v => draw(st, mut v) }
+        if win.present_offscreen(mut scene, kind, false) == 0u64 { return 3u8 }
+        if !win.screenshot("counter-$i.png") { return 4u8 }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { render() }
+}

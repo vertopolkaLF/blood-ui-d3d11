@@ -1,0 +1,18 @@
+* text=auto eol=lf
+pkg/ui/blood/** -text linguist-vendored
+pkg/ui/app/*.blood -text linguist-vendored
+pkg/ui/authority/** -text linguist-vendored
+pkg/ui/doc/** -text linguist-vendored
+pkg/ui/handoff/** -text linguist-vendored
+pkg/ui/render_plan/** -text linguist-vendored
+pkg/ui/tokens/** -text linguist-vendored
+pkg/ui/native/BLOOD-LICENSE.txt -text
+pkg/ui/BLOOD-LICENSE.txt -text
+tests/upstream/** -text linguist-vendored
+pkg/ui/win/** -text linguist-vendored
+pkg/ui/linux/** -text linguist-vendored
+pkg/ui/mac/** -text linguist-vendored
+pkg/ui/*.h -text linguist-vendored
+pkg/ui/native/d3d11_shaders.h text eol=lf linguist-generated
+# Preserve the single trailing blank line from the verified release.
+pkg/ui/tokens/keys.blood whitespace=-blank-at-eof

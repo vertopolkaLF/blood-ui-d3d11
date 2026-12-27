@@ -1,0 +1,58 @@
+namespace offscreen
+
+priv fn snapshot(mut win: ui.Window, mut scene: ui.Scene<Msg>, count: i64) -> buf<u8> needs { ui.WindowHost } {
+    scene.invalidate()
+    let kind = scene.step_host_with(State { count }, mut win) { s, mut v => draw(s, mut v) }
+    assert win.present_offscreen(mut scene, kind, false) != 0u64
+    let n = win.pixel_size().byte_len()
+    let pixels = std.buf.filled<u8>(n, 0u8)
+    let written = {
+        let dst = std.buf.slice_u8_mut(mut pixels, 0u64, n)
+        win.read_pixels(mut dst)
+    }
+    assert written == n
+    move pixels
+}
+
+test "changing the counter changes pixels and resetting restores the original image" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(WIDTH, HEIGHT, "State test", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<Msg>(64u64, WIDTH, HEIGHT)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let zero = snapshot(mut win, mut scene, 0)
+        let one = snapshot(mut win, mut scene, 1)
+        let reset = snapshot(mut win, mut scene, 0)
+        let n = win.pixel_size().byte_len()
+        assert n == 320u64 * 160u64 * 4u64
+        let changed = 0u64
+        for i in 0u64..n {
+            if zero.get(i) != one.get(i) { changed += 1u64 }
+            assert zero.get(i) == reset.get(i)
+        }
+        assert changed > 0u64 && changed < n / 2u64
+    }
+}
+
+test "a short destination is rejected without writing partial rows at 2x scale" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(WIDTH, HEIGHT, "Size test", .Dark, .Headless { scale: .Retina2x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<Msg>(64u64, WIDTH, HEIGHT)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = snapshot(mut win, mut scene, 1)
+        let n = win.pixel_size().byte_len()
+        assert n == 640u64 * 320u64 * 4u64
+        let short = std.buf.filled<u8>(n - 1u64, 42u8)
+        let written = {
+            let dst = std.buf.slice_u8_mut(mut short, 0u64, n - 1u64)
+            win.read_pixels(mut dst)
+        }
+        assert written == 0u64
+        assert short.get(0u64) == 42u8 && short.get(n - 2u64) == 42u8
+    }
+}

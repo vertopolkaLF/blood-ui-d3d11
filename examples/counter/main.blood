@@ -1,0 +1,68 @@
+/// Interactive counter example built on the native Blood `ui` API.
+namespace counter
+
+@derive(Copy, Eq)
+priv enum Msg {
+    Decrement
+    Increment
+    Reset
+}
+
+@derive(Copy)
+priv struct State {
+    count: i64 = 0
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root_st = v.style(ui.Style.plain().with_bg(theme.bg).with_pad_all(12.0))
+    let card_st = v.style(
+        ui.Style.plain()
+            .with_bg(theme.surface)
+            .with_border(1.0, theme.border)
+            .with_radius(10.0)
+            .with_corners(.Rounded)
+            .with_pad_xy(16.0, 14.0),
+    )
+    let label_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            .with_color(theme.muted),
+    )
+    let value_st = v.style(
+        ui.Style.plain()
+            .with_font(ui.Font.sized(28.0, ui.FACE_SEMIBOLD))
+            .with_color(theme.text),
+    )
+
+    v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        v.key(.Up, ui.Mods {}, .Increment)
+        v.key(.Down, ui.Mods {}, .Decrement)
+        v.col("card", ui.Box { max_w: 296.0, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.col("summary", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("label", "Counter", label_st)
+                v.text("value", "${s.count}", value_st)
+            }
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "decrement", "Decrease", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .Decrement)
+                ui.kit.button(mut v, "increment", "Increase", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .Increment)
+                ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: s.count == 0 }, .Dark, .Reset)
+            }
+        }
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Decrement => s.count -= 1
+        .Increment => s.count += 1
+        .Reset => s.count = 0
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Counter", 360.0, 200.0, State {}, draw, on)
+    }
+}
